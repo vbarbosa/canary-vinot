@@ -1,0 +1,439 @@
+From 78439e0ce4cae8249d9a269e4ce32e83832d6fcd Mon Sep 17 00:00:00 2001
+From: vbarbosa <vbarbosa.maria@gmail.com>
+Date: Mon, 14 Dec 2026 22:08:30 +0000
+Subject: [PATCH] feat(seguranca): linha SEGURANCA_LOGIN por tentativa de login
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Cada POST type=login escreve, crua no stdout (sem timestamp nem cor):
+SEGURANCA_LOGIN resultado=<ok|falha|bloqueio> ip=<ip|-> conta=<mascarada|-> rota=/login servico=otbr_login
+
+- ok: login aceito; falha: credencial inválida (LS-3); bloqueio: 429 do limite por IP.
+- IP é o par TCP (RemoteIP), não o X-Forwarded-For, que o cliente pode forjar.
+- Conta mascarada (2 primeiros caracteres + *** + @domínio) e saneada contra injeção de linha.
+- Erros internos (banco, gRPC fora) não geram a linha: já saem como ERROR.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/api/limiter/limiter.go                | 31 ++++++++
+ src/api/limiter/limiter_seguranca_test.go | 73 ++++++++++++++++++
+ src/api/login.go                          |  5 ++
+ src/api/login_seguranca_test.go           | 92 ++++++++++++++++++++++
+ src/logger/seguranca.go                   | 93 +++++++++++++++++++++++
+ src/logger/seguranca_test.go              | 47 ++++++++++++
+ 6 files changed, 341 insertions(+)
+ create mode 100644 src/api/limiter/limiter_seguranca_test.go
+ create mode 100644 src/api/login_seguranca_test.go
+ create mode 100644 src/logger/seguranca.go
+ create mode 100644 src/logger/seguranca_test.go
+
+diff --git a/src/api/limiter/limiter.go b/src/api/limiter/limiter.go
+index 8576982..336fc6e 100644
+--- a/src/api/limiter/limiter.go
++++ b/src/api/limiter/limiter.go
+@@ -1,12 +1,16 @@
+ package limiter
+ 
+ import (
++	"bytes"
++	"encoding/json"
++	"io"
+ 	"net/http"
+ 	"sync"
+ 	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+ 	"github.com/opentibiabr/login-server/src/configs"
++	"github.com/opentibiabr/login-server/src/logger"
+ 
+ 	"golang.org/x/time/rate"
+ )
+@@ -62,8 +66,35 @@ func (rl *IPRateLimiter) Limit() gin.HandlerFunc {
+ 
+ 		limiter := rl.getVisitor(ip)
+ 		if !limiter.Allow() {
++			registrarBloqueioLogin(c)
+ 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+ 		}
+ 		c.Next()
+ 	}
+ }
++
++var rotasLogin = map[string]bool{"/": true, "/login": true, "/login.php": true}
++
++// registrarBloqueioLogin escreve SEGURANCA_LOGIN resultado=bloqueio quando o limite barra
++// uma tentativa de login (POST type=login). Outros tipos (eventschedule, boostedcreature...) não geram linha.
++func registrarBloqueioLogin(c *gin.Context) {
++	if c.Request.Method != http.MethodPost || !rotasLogin[c.Request.URL.Path] || c.Request.Body == nil {
++		return
++	}
++
++	corpo, err := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
++	if err != nil {
++		return
++	}
++	c.Request.Body = io.NopCloser(bytes.NewReader(corpo))
++
++	var payload struct {
++		Type  string `json:"type"`
++		Email string `json:"email"`
++	}
++	if json.Unmarshal(corpo, &payload) != nil || payload.Type != "login" {
++		return
++	}
++
++	logger.SegurancaLogin(logger.ResultadoBloqueio, c.RemoteIP(), payload.Email)
++}
+diff --git a/src/api/limiter/limiter_seguranca_test.go b/src/api/limiter/limiter_seguranca_test.go
+new file mode 100644
+index 0000000..b6a00ea
+--- /dev/null
++++ b/src/api/limiter/limiter_seguranca_test.go
+@@ -0,0 +1,73 @@
++package limiter
++
++import (
++	"bytes"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/opentibiabr/login-server/src/configs"
++	"github.com/opentibiabr/login-server/src/logger"
++	log "github.com/sirupsen/logrus"
++	"golang.org/x/time/rate"
++)
++
++func TestBloqueioGeraLinhaDeSeguranca(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	rl := &IPRateLimiter{
++		Visitors: map[string]*Visitor{},
++		Mu:       &sync.RWMutex{},
++		Configs:  configs.RateLimiter{Rate: rate.Limit(0), Burst: 0},
++	}
++	r := gin.New()
++	r.Use(rl.Limit())
++	r.POST("/login", func(c *gin.Context) { c.Status(http.StatusOK) })
++
++	saida := capturar(t, func() {
++		for _, corpo := range []string{
++			`{"type":"login","email":"teste-vigia@example.invalid","password":"segredo"}`,
++			`{"type":"eventschedule"}`,
++		} {
++			w := httptest.NewRecorder()
++			req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBufferString(corpo))
++			req.RemoteAddr = "100.64.0.9:5555"
++			r.ServeHTTP(w, req)
++			if w.Code != http.StatusTooManyRequests {
++				t.Fatalf("esperado 429, veio %d", w.Code)
++			}
++		}
++	})
++
++	esperado := "SEGURANCA_LOGIN resultado=bloqueio ip=100.64.0.9 conta=te***@example.invalid rota=/login servico=otbr_login\n"
++	if saida != esperado {
++		t.Fatalf("saida = %q", saida)
++	}
++	if strings.Contains(saida, "segredo") {
++		t.Fatal("senha vazou no log")
++	}
++}
++
++func capturar(t *testing.T, f func()) string {
++	t.Helper()
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	original := os.Stdout
++	os.Stdout = w
++	logger.Init(log.InfoLevel)
++	defer func() {
++		os.Stdout = original
++		logger.Init(log.InfoLevel)
++	}()
++
++	f()
++	w.Close()
++	dados, _ := io.ReadAll(r)
++	return string(dados)
++}
+diff --git a/src/api/login.go b/src/api/login.go
+index 8d4398f..5533546 100644
+--- a/src/api/login.go
++++ b/src/api/login.go
+@@ -57,10 +57,15 @@ func (_api *Api) login(c *gin.Context) {
+ 		}
+ 
+ 		if res.GetError() != nil {
++			if int(res.GetError().GetCode()) == serviceerrors.CodeInvalidCredentials {
++				logger.SegurancaLogin(logger.ResultadoFalha, c.RemoteIP(), payload.Email)
++			}
+ 			c.JSON(http.StatusOK, buildErrorPayloadFromMessage(res))
+ 			return
+ 		}
+ 
++		logger.SegurancaLogin(logger.ResultadoOk, c.RemoteIP(), payload.Email)
++
+ 		response := buildPayloadFromMessage(res, payload)
+ 		response.Session.SessionKey = buildSessionKey(response.Session.SessionKey, _api.authTypeIsPassword(), payload.Email, payload.Password)
+ 		c.JSON(http.StatusOK, response)
+diff --git a/src/api/login_seguranca_test.go b/src/api/login_seguranca_test.go
+new file mode 100644
+index 0000000..ff41bc9
+--- /dev/null
++++ b/src/api/login_seguranca_test.go
+@@ -0,0 +1,92 @@
++package api
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++	"github.com/opentibiabr/login-server/src/api/models"
++	"github.com/opentibiabr/login-server/src/grpc/login_proto_messages"
++	"github.com/opentibiabr/login-server/src/logger"
++	"github.com/opentibiabr/login-server/src/serviceerrors"
++	log "github.com/sirupsen/logrus"
++	"github.com/stretchr/testify/assert"
++)
++
++func capturarStdout(t *testing.T, f func()) string {
++	t.Helper()
++	r, w, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	original := os.Stdout
++	os.Stdout = w
++	logger.Init(log.InfoLevel)
++	defer func() {
++		os.Stdout = original
++		logger.Init(log.InfoLevel)
++	}()
++
++	f()
++	w.Close()
++	dados, _ := io.ReadAll(r)
++	return string(dados)
++}
++
++func Test_loginHandlerEscreveLinhaDeSeguranca(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++
++	casos := []struct {
++		nome     string
++		resposta *login_proto_messages.LoginResponse
++		esperado string
++	}{
++		{
++			nome: "ok",
++			resposta: &login_proto_messages.LoginResponse{
++				Session:  &login_proto_messages.Session{SessionKey: "x"},
++				PlayData: &login_proto_messages.PlayData{},
++			},
++			esperado: "SEGURANCA_LOGIN resultado=ok ip=100.64.0.7 conta=us***@example.com rota=/login servico=otbr_login\n",
++		},
++		{
++			nome: "falha",
++			resposta: &login_proto_messages.LoginResponse{
++				Error: &login_proto_messages.Error{Code: serviceerrors.CodeInvalidCredentials, Message: "invalid"},
++			},
++			esperado: "SEGURANCA_LOGIN resultado=falha ip=100.64.0.7 conta=us***@example.com rota=/login servico=otbr_login\n",
++		},
++		{
++			nome: "erro interno nao e tentativa de senha",
++			resposta: &login_proto_messages.LoginResponse{
++				Error: &login_proto_messages.Error{Code: serviceerrors.CodeDatabaseUnavailable, Message: "db"},
++			},
++			esperado: "",
++		},
++	}
++
++	for _, caso := range casos {
++		t.Run(caso.nome, func(t *testing.T) {
++			api := &Api{GrpcConnection: newInMemoryLoginClient(t, caso.resposta)}
++			router := gin.New()
++			router.POST("/login", api.login)
++
++			corpo, _ := json.Marshal(models.RequestPayload{Type: "login", Email: "user@example.com", Password: "password123"})
++			saida := capturarStdout(t, func() {
++				req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewBuffer(corpo))
++				req.RemoteAddr = "100.64.0.7:40000"
++				req.Header.Set("X-Forwarded-For", "1.2.3.4")
++				rec := httptest.NewRecorder()
++				router.ServeHTTP(rec, req)
++				assert.Equal(t, http.StatusOK, rec.Code)
++			})
++			assert.Equal(t, caso.esperado, saida)
++			assert.NotContains(t, saida, "password123")
++		})
++	}
++}
+diff --git a/src/logger/seguranca.go b/src/logger/seguranca.go
+new file mode 100644
+index 0000000..0b9a196
+--- /dev/null
++++ b/src/logger/seguranca.go
+@@ -0,0 +1,93 @@
++package logger
++
++import (
++	"fmt"
++	"strings"
++	"unicode/utf8"
++)
++
++// Linha de auditoria de login lida pelo vigia de segurança (homelab-monitor) via `docker logs`.
++// Formato fixo, sem timestamp nem cor:
++//   SEGURANCA_LOGIN resultado=<ok|falha|bloqueio> ip=<ip|-> conta=<mascarada|-> rota=/login servico=otbr_login
++// Nunca registra senha, token nem a conta inteira.
++
++const (
++	ResultadoOk       = "ok"
++	ResultadoFalha    = "falha"
++	ResultadoBloqueio = "bloqueio"
++
++	maxDominio = 64
++)
++
++// SegurancaLogin escreve uma linha de auditoria de tentativa de login.
++func SegurancaLogin(resultado, ip, conta string) {
++	line := FormatarSegurancaLogin(resultado, ip, conta)
++
++	loggerMu.Lock()
++	defer loggerMu.Unlock()
++
++	fmt.Fprintln(logger.Out, line)
++}
++
++// FormatarSegurancaLogin monta a linha sem escrevê-la.
++func FormatarSegurancaLogin(resultado, ip, conta string) string {
++	ip = limpar(ip, 64)
++	if ip == "" {
++		ip = "-"
++	}
++
++	return fmt.Sprintf(
++		"SEGURANCA_LOGIN resultado=%s ip=%s conta=%s rota=/login servico=otbr_login",
++		resultado, ip, MascararConta(conta),
++	)
++}
++
++// MascararConta devolve os 2 primeiros caracteres + "***" (+ "@domínio" se for e-mail).
++// Contas de até 2 caracteres mostram só o primeiro, para nunca expor a conta inteira.
++func MascararConta(conta string) string {
++	conta = strings.TrimSpace(conta)
++	if conta == "" {
++		return "-"
++	}
++
++	local, dominio := conta, ""
++	if i := strings.LastIndex(conta, "@"); i >= 0 {
++		local, dominio = conta[:i], conta[i+1:]
++	}
++
++	n := utf8.RuneCountInString(local)
++	mostrar := 2
++	if n <= 2 {
++		mostrar = n - 1
++	}
++	if mostrar < 0 {
++		mostrar = 0
++	}
++	prefixo := limpar(string([]rune(local)[:mostrar]), 2)
++
++	saida := prefixo + "***"
++	if dominio != "" {
++		saida += "@" + limpar(dominio, maxDominio)
++	}
++	return saida
++}
++
++// limpar troca tudo que não for seguro numa linha chave=valor por "_" (evita injeção de linhas/campos).
++func limpar(s string, max int) string {
++	var b strings.Builder
++	count := 0
++	for _, r := range s {
++		if count >= max {
++			break
++		}
++		switch {
++		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
++			r == '.', r == '-', r == '_', r == ':', r == '+':
++			b.WriteRune(r)
++		default:
++			b.WriteRune('_')
++		}
++		count++
++	}
++	return b.String()
++}
+diff --git a/src/logger/seguranca_test.go b/src/logger/seguranca_test.go
+new file mode 100644
+index 0000000..ebf507c
+--- /dev/null
++++ b/src/logger/seguranca_test.go
+@@ -0,0 +1,47 @@
++package logger
++
++import (
++	"bytes"
++	"testing"
++)
++
++func TestMascararConta(t *testing.T) {
++	casos := map[string]string{
++		"":                            "-",
++		"   ":                         "-",
++		"teste-vigia@example.invalid": "te***@example.invalid",
++		"jogador123":                  "jo***",
++		"ab":                          "a***",
++		"a":                           "***",
++		"x\nSEGURANCA_LOGIN@evil com": "x_***@evil_com",
++		"ma ria@d":                    "ma***@d",
++	}
++	for entrada, esperado := range casos {
++		if got := MascararConta(entrada); got != esperado {
++			t.Errorf("MascararConta(%q) = %q, esperado %q", entrada, got, esperado)
++		}
++	}
++}
++
++func TestFormatarSegurancaLogin(t *testing.T) {
++	got := FormatarSegurancaLogin(ResultadoFalha, "100.64.0.1", "teste-vigia@example.invalid")
++	esperado := "SEGURANCA_LOGIN resultado=falha ip=100.64.0.1 conta=te***@example.invalid rota=/login servico=otbr_login"
++	if got != esperado {
++		t.Fatalf("got %q", got)
++	}
++	if got := FormatarSegurancaLogin(ResultadoOk, "", ""); got != "SEGURANCA_LOGIN resultado=ok ip=- conta=- rota=/login servico=otbr_login" {
++		t.Fatalf("got %q", got)
++	}
++}
++
++func TestSegurancaLoginEscreveLinhaCrua(t *testing.T) {
++	var buf bytes.Buffer
++	antigo := logger.Out
++	logger.SetOutput(&buf)
++	defer logger.SetOutput(antigo)
++
++	SegurancaLogin(ResultadoBloqueio, "::1", "conta")
++	if buf.String() != "SEGURANCA_LOGIN resultado=bloqueio ip=::1 conta=co*** rota=/login servico=otbr_login\n" {
++		t.Fatalf("linha inesperada: %q", buf.String())
++	}
++}
+-- 
+2.34.1
+

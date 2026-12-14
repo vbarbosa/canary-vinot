@@ -47,7 +47,7 @@ O compose desta pasta tem `name: otbr`. O `docker-compose.override.yml` é carre
 |---|---|---|---|
 | `otbr-database-1` | `database` (mariadb) | `127.0.0.1:3306` | tem healthcheck; volume `otbr_db-volume` |
 | `otbr-server-1` | `server` (jogo) | `100.70.92.116:7171` e `:7172` | monta `../data`, `../data-otservbr-global`, `../logs` |
-| `otbr-login-1` | `login` (imagem `vinot/login-server:local`) | `100.70.92.116:8080`, `127.0.0.1:9090` | |
+| `otbr-login-1` | `login` (imagem `vinot/login-server:local`) | `100.70.92.116:8080`, `127.0.0.1:9090` | imagem gerada por `docker/login-server/build.sh` (ver `docker/login-server/README.md`) |
 | `otbr-cockpit-1` | `cockpit` | `100.70.92.116:8090` | volume `otbr_cockpit-icons` |
 
 Rede `otbr_canary-net`. Os serviços `server`, `login`, `cockpit` e `portal` esperam o `database` ficar saudável (`depends_on: service_healthy`).
